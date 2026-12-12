@@ -5,6 +5,10 @@ import {
   decodeHtmlEntities,
   extractJsonArrayAfter,
   extractOfficialSource,
+  isInferredOngoingHalfStaffOrder,
+  parseFlagsExpressDateRange,
+  parseMinnesotaGovernorDates,
+  resolveJurisdictionFromName,
   resolveUserLocation,
   sanitizeHttpUrl,
   stripHtml,
@@ -123,8 +127,8 @@ describe('extractJsonArrayAfter', () => {
     ];
     const source = `<script>var posts = ${JSON.stringify(payload)}; const other = 1;</script>`;
     const extracted = extractJsonArrayAfter(source, /var\s+posts\s*=\s*/);
-    assert.ok(extracted !== null);
-    assert.deepEqual(JSON.parse(extracted), payload);
+    assert.notEqual(extracted, null);
+    assert.deepEqual(JSON.parse(extracted!), payload);
   });
 
   it('extracts empty arrays', () => {
@@ -267,5 +271,183 @@ describe('resolveUserLocation', () => {
     assert.equal(res.stateCode, null);
     assert.equal(res.stateName, null);
     assert.equal(res.source, 'none');
+  });
+});
+
+describe('parseMinnesotaGovernorDates', () => {
+  it('sets both dateStart and dateEnd to the observance day for future single-day orders', () => {
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Governor Walz ordered flags to fly at half-staff from sunrise to sunset on May 15, 2026 in honor of Peace Officers Memorial Day.',
+        '2026-05-12'
+      ),
+      { dateStart: '2026-05-15', dateEnd: '2026-05-15', isOngoing: false }
+    );
+
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Flags are ordered to half-staff from sunrise until sunset on Monday, May 25, 2026.',
+        '2026-05-21'
+      ),
+      { dateStart: '2026-05-25', dateEnd: '2026-05-25', isOngoing: false }
+    );
+  });
+
+  it('uses pubIso as dateStart and parsed end date for multi-day orders', () => {
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Flags are ordered to fly at half-staff effective immediately until sunset on December 18, 2026.',
+        '2026-12-12'
+      ),
+      { dateStart: '2026-12-12', dateEnd: '2026-12-18', isOngoing: false }
+    );
+  });
+
+  it('rolls December posts mentioning January dates into the following year', () => {
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Flags are ordered to fly at half-staff through sunset on January 2.',
+        '2026-12-29'
+      ),
+      { dateStart: '2026-12-29', dateEnd: '2027-01-02', isOngoing: false }
+    );
+
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Flags will fly at half-staff from sunrise to sunset on January 3.',
+        '2026-12-29'
+      ),
+      { dateStart: '2027-01-03', dateEnd: '2027-01-03', isOngoing: false }
+    );
+  });
+
+  it('marks open-ended orders without an end date as ongoing', () => {
+    assert.deepEqual(
+      parseMinnesotaGovernorDates(
+        'Governor Walz has ordered flags to fly at half-staff effective immediately until further notice.',
+        '2026-12-12'
+      ),
+      { dateStart: '2026-12-12', dateEnd: null, isOngoing: true }
+    );
+  });
+});
+
+describe('isInferredOngoingHalfStaffOrder', () => {
+  it('returns true for TBD header paired with an open-ended order and no explicit end date', () => {
+    const html =
+      '<p>May 1, 2026 through (to be determined)</p><p>Flags shall fly at half-staff effective immediately until the day of interment.</p>';
+    assert.equal(isInferredOngoingHalfStaffOrder(html, ''), true);
+  });
+
+  it('returns false when TBD header is missing or an explicit single-day/end date is present', () => {
+    assert.equal(
+      isInferredOngoingHalfStaffOrder(
+        '<p>Flags shall fly at half-staff effective immediately until further notice.</p>',
+        ''
+      ),
+      true
+    );
+    assert.equal(
+      isInferredOngoingHalfStaffOrder(
+        '<p>May 1, 2026</p><p>Flags shall fly at half-staff effective immediately.</p>',
+        ''
+      ),
+      false
+    );
+    assert.equal(
+      isInferredOngoingHalfStaffOrder(
+        '<p>May 1, 2026 through (to be determined)</p><p>Flags shall fly at half-staff from sunrise to sunset on May 5, 2026.</p>',
+        ''
+      ),
+      false
+    );
+    assert.equal(
+      isInferredOngoingHalfStaffOrder(
+        '<p>May 1, 2026 through (to be determined)</p><p>Flags shall fly at half-staff effective immediately through May 5, 2026.</p>',
+        ''
+      ),
+      false
+    );
+  });
+});
+
+describe('parseFlagsExpressDateRange', () => {
+  it('parses single-day, same-month, cross-year, and open-ended ranges', () => {
+    assert.deepEqual(parseFlagsExpressDateRange('May 15, 2026', 2026), {
+      dateStart: '2026-05-15',
+      dateEnd: '2026-05-15',
+      isOngoing: false,
+    });
+    assert.deepEqual(parseFlagsExpressDateRange('May 1-3, 2026', 2026), {
+      dateStart: '2026-05-01',
+      dateEnd: '2026-05-03',
+      isOngoing: false,
+    });
+    assert.deepEqual(parseFlagsExpressDateRange('December 30 - January 2, 2026', 2026), {
+      dateStart: '2025-12-30',
+      dateEnd: '2026-01-02',
+      isOngoing: false,
+    });
+    assert.deepEqual(parseFlagsExpressDateRange('December 30, 2025 - January 2', 2025), {
+      dateStart: '2025-12-30',
+      dateEnd: '2026-01-02',
+      isOngoing: false,
+    });
+    assert.deepEqual(parseFlagsExpressDateRange('Beginning May 1, 2026', 2026), {
+      dateStart: '2026-05-01',
+      dateEnd: null,
+      isOngoing: true,
+    });
+    assert.deepEqual(parseFlagsExpressDateRange('May 1, 2026 - Until Further Notice', 2026), {
+      dateStart: '2026-05-01',
+      dateEnd: null,
+      isOngoing: true,
+    });
+  });
+
+  it('returns null for empty or unparseable date strings', () => {
+    assert.equal(parseFlagsExpressDateRange('', 2026), null);
+    assert.equal(parseFlagsExpressDateRange('Until Further Notice', 2026), null);
+  });
+});
+
+describe('resolveJurisdictionFromName', () => {
+  it('resolves federal, state, D.C., and territory names and rejects unknowns', () => {
+    assert.deepEqual(resolveJurisdictionFromName('Entire United States'), {
+      scope: 'federal',
+      stateCode: null,
+      stateName: null,
+    });
+    assert.deepEqual(resolveJurisdictionFromName('Nationwide'), {
+      scope: 'federal',
+      stateCode: null,
+      stateName: null,
+    });
+    assert.deepEqual(resolveJurisdictionFromName('Minnesota'), {
+      scope: 'state',
+      stateCode: 'MN',
+      stateName: 'Minnesota',
+    });
+    assert.deepEqual(resolveJurisdictionFromName('MN'), {
+      scope: 'state',
+      stateCode: 'MN',
+      stateName: 'Minnesota',
+    });
+    assert.deepEqual(resolveJurisdictionFromName('Washington, D.C.'), {
+      scope: 'state',
+      stateCode: 'DC',
+      stateName: 'District of Columbia',
+    });
+    assert.deepEqual(resolveJurisdictionFromName('Puerto Rico'), {
+      scope: 'state',
+      stateCode: 'PR',
+      stateName: 'Puerto Rico',
+    });
+    assert.deepEqual(resolveJurisdictionFromName('Virgin Islands'), {
+      scope: 'state',
+      stateCode: 'VI',
+      stateName: 'U.S. Virgin Islands',
+    });
+    assert.equal(resolveJurisdictionFromName('Canada'), null);
   });
 });

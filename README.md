@@ -10,7 +10,7 @@ A mobile-first, responsive web application that shows at a glance whether the Am
 - **Progressive Disclosure**: Keeps the initial view minimal while letting you expand full proclamation texts or browse recent state and federal orders on demand.
 - **Real-Time Multi-Source Aggregation (`/api/flag-status`)**:
   - **Federal**: Live RSS feed from [White House Presidential Proclamations](https://www.whitehouse.gov/presidential-actions/proclamations/).
-  - **National & 50-State Aggregation**: Live proclamations and official `.gov` / GovDelivery PDF links from [HalfStaff.org](https://halfstaff.org/).
+  - **National & 50-State Aggregation**: Live proclamations and official `.gov` / GovDelivery PDF links from [HalfStaff.org](https://halfstaff.org/) and [American Flags Express](https://flagsexpress.com/blog/flags-half-staff/).
   - **State Portals**: Direct links and scrapers for state flag status portals, including [Minnesota Governor's Flag Status](https://mn.gov/governor/newsroom/flag-status/), [Wisconsin Dept. of Military Affairs](https://dma.wi.gov/flag-lowering-orders/), [Maryland Secretary of State](https://sos.maryland.gov/Pages/Services/Flag-Status.aspx), and [Iowa Governor's Newsroom](https://governor.iowa.gov/newsroom).
 - **State Selection & Auto-Locate**: Supports all 50 U.S. states, D.C., and U.S. territories with local storage persistence and one-tap geolocation.
 - **Browser Alerts & Calendar Integration**: Subscribe to browser notifications for new half-staff orders, add any proclamation directly to **Google Calendar**, or download an `.ics` calendar file.
@@ -34,6 +34,9 @@ npm run dev
 ### Production Build
 
 ```bash
+# Run unit tests
+npm test
+
 # Type-check and build for production
 npm run build
 

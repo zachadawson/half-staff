@@ -123,7 +123,12 @@ export default {
     if (env.ASSETS) {
       const assetResponse = await env.ASSETS.fetch(request);
       const secured = withSecurityHeaders(assetResponse);
-      if (url.pathname === '/sw.js' || url.pathname === '/' || url.pathname === '/index.html') {
+      if (
+        url.pathname === '/sw.js' ||
+        url.pathname === '/' ||
+        url.pathname === '/index.html' ||
+        url.pathname === '/manifest.webmanifest'
+      ) {
         const headers = new Headers(secured.headers);
         headers.set('Cache-Control', 'no-cache');
         return new Response(secured.body, {

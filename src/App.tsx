@@ -381,7 +381,9 @@ export function App() {
               showToast(
                 ok
                   ? 'Live flag status updated'
-                  : 'Could not refresh live feeds — showing last known status'
+                  : hasLoadedRef.current
+                    ? 'Could not refresh live feeds — showing last known status'
+                    : 'Could not reach live feeds — please try again'
               );
             }
           }
@@ -681,7 +683,9 @@ export function App() {
     return payload.sources.some(
       (src) =>
         src.status === 'degraded' &&
-        (src.name.includes('HalfStaff.org') || src.name.includes('White House'))
+        (src.name.includes('HalfStaff.org') ||
+          src.name.includes('White House') ||
+          src.name.includes('American Flags Express'))
     );
   }, [payload]);
 

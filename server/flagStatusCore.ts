@@ -1490,7 +1490,7 @@ export function resolveJurisdictionFromName(rawLocation: string): {
   const normalized = decodeHtmlEntities(rawLocation || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/['’`.]/g, '')
+    .replace(/['’`.,]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -1740,6 +1740,60 @@ async function enrichFlagsExpressDetail(
   }
 }
 
+export function parseMinnesotaGovernorDates(
+  text: string,
+  pubIso: string
+): { dateStart: string; dateEnd: string | null; isOngoing: boolean } {
+  const fallbackYear = Number.parseInt(pubIso.slice(0, 4), 10);
+  const pubMonth = Number.parseInt(pubIso.slice(5, 7), 10);
+
+  const resolveMentionedDate = (
+    monthName: string,
+    dayStr: string,
+    yearStr?: string
+  ): string | null => {
+    const month = MONTH_MAP[monthName.toLowerCase()];
+    const day = Number.parseInt(dayStr, 10);
+    if (!month) return null;
+    const year = yearStr
+      ? Number.parseInt(yearStr, 10)
+      : month < pubMonth && pubMonth - month >= 6
+        ? fallbackYear + 1
+        : fallbackYear;
+    return buildIsoDate(year, month, day);
+  };
+
+  const singleDayRe = new RegExp(
+    `(?:from\\s+)?sunrise\\s+(?:to|until)\\s+sunset\\s+on\\s+(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\\s+)?(${MONTH_NAME_PATTERN})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?`,
+    'i'
+  );
+  const singleDayMatch = text.match(singleDayRe);
+  if (singleDayMatch) {
+    const parsedDay = resolveMentionedDate(
+      singleDayMatch[1],
+      singleDayMatch[2],
+      singleDayMatch[3]
+    );
+    if (parsedDay) {
+      return { dateStart: parsedDay, dateEnd: parsedDay, isOngoing: false };
+    }
+  }
+
+  const endRe = new RegExp(
+    `(?:through|until)\\s+(?:sunset|sunrise)?\\s*(?:on\\s+)?(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\\s+)?(${MONTH_NAME_PATTERN})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?`,
+    'i'
+  );
+  const endMatch = text.match(endRe);
+  if (endMatch) {
+    const parsedEnd = resolveMentionedDate(endMatch[1], endMatch[2], endMatch[3]);
+    if (parsedEnd && parsedEnd >= pubIso) {
+      return { dateStart: pubIso, dateEnd: parsedEnd, isOngoing: false };
+    }
+  }
+
+  return { dateStart: pubIso, dateEnd: null, isOngoing: true };
+}
+
 async function fetchMinnesotaGovernorUpdates(): Promise<{
   notices: NormalizedNotice[];
   ok: boolean;
@@ -1776,31 +1830,8 @@ async function fetchMinnesotaGovernorUpdates(): Promise<{
       const pubDate = pubDateRaw ? new Date(pubDateRaw) : null;
       if (!pubDate || isNaN(pubDate.getTime())) continue;
 
-      const dateStart = toChicagoIsoDate(pubDate);
-      const fallbackYear = Number.parseInt(dateStart.slice(0, 4), 10);
-
-      let dateEnd: string | null = null;
-      let isOngoing = true;
-
-      const endRe = new RegExp(
-        `(?:through|until)\\s+(?:sunset|sunrise)?\\s*(?:on\\s+)?(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\\s+)?(${MONTH_NAME_PATTERN})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?`,
-        'i'
-      );
-      const singleDayRe = new RegExp(
-        `(?:from\\s+)?sunrise\\s+(?:to|until)\\s+sunset\\s+on\\s+(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\\s+)?(${MONTH_NAME_PATTERN})\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?`,
-        'i'
-      );
-      const explicitMatch = text.match(endRe) || text.match(singleDayRe);
-      if (explicitMatch) {
-        const month = MONTH_MAP[explicitMatch[1].toLowerCase()];
-        const day = Number.parseInt(explicitMatch[2], 10);
-        const year = explicitMatch[3] ? Number.parseInt(explicitMatch[3], 10) : fallbackYear;
-        const parsedEnd = month ? buildIsoDate(year, month, day) : null;
-        if (parsedEnd && parsedEnd >= dateStart) {
-          dateEnd = parsedEnd;
-          isOngoing = false;
-        }
-      }
+      const pubIso = toChicagoIsoDate(pubDate);
+      const { dateStart, dateEnd, isOngoing } = parseMinnesotaGovernorDates(text, pubIso);
 
       const rawLink = ((item.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || '').trim();
       const safePostLink = sanitizeHttpUrl(
