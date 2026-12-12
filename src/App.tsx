@@ -24,10 +24,12 @@ import {
   US_STATES_ONLY,
   US_TERRITORIES_AND_DC,
   VALID_STATE_CODES,
+  US_TERRITORY_COUNTRY_CODES,
   STATE_OFFICIAL_LINKS,
   toSafeHttpUrl,
   isNoticeActiveOnDate,
   formatDateRange,
+  formatRelativeTime,
   getLocalDateIso,
   getGoogleCalendarUrl,
   downloadNoticeIcs,
@@ -38,18 +40,68 @@ const STORAGE_ALERT_KEY = 'halfstaff_alerts_enabled';
 const STORAGE_THEME_KEY = 'halfstaff_theme_preference';
 const STORAGE_LAST_NOTIFIED_KEY = 'halfstaff_last_notified_id';
 const INITIAL_HISTORY_LIMIT = 8;
+const MAX_NOTIFIED_IDS = 50;
+
+function loadNotifiedIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_LAST_NOTIFIED_KEY);
+    if (!raw) return new Set();
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          const ids = parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+          return new Set(ids.slice(-MAX_NOTIFIED_IDS));
+        }
+      } catch {
+        // fall through to legacy plain-string handling
+      }
+    }
+    return new Set([raw]);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistNotifiedIds(ids: Set<string>): void {
+  if (ids.size > MAX_NOTIFIED_IDS) {
+    const recent = Array.from(ids).slice(-MAX_NOTIFIED_IDS);
+    ids.clear();
+    for (const id of recent) ids.add(id);
+  }
+  try {
+    localStorage.setItem(STORAGE_LAST_NOTIFIED_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 /**
- * Fetches JSON with a strict client-side timeout so requests can never hang
- * indefinitely in mobile browsers or Service Workers.
+ * Fetches JSON with a strict client-side timeout and optional external AbortSignal
+ * so requests can never hang indefinitely or outlive superseded fetches.
  */
 async function fetchJsonWithTimeout<T>(
   url: string,
   options: RequestInit = {},
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  externalSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
+  const parentSignal = externalSignal || options.signal;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason);
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
@@ -74,6 +126,9 @@ async function fetchJsonWithTimeout<T>(
     ]);
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
   }
 }
 
@@ -217,7 +272,7 @@ export function App() {
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   // Progressive disclosure & multi-order states
-  const [activePrimaryIndex, setActivePrimaryIndex] = useState<number>(0);
+  const [selectedPrimaryId, setSelectedPrimaryId] = useState<string | null>(null);
   const [showHeroFullText, setShowHeroFullText] = useState<boolean>(false);
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
   const [drawerFilter, setDrawerFilter] = useState<'all' | 'state' | 'federal'>('all');
@@ -225,17 +280,29 @@ export function App() {
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const lastNotifiedIdRef = useRef<string | null>(
-    (() => {
-      try {
-        return localStorage.getItem(STORAGE_LAST_NOTIFIED_KEY);
-      } catch {
-        return null;
-      }
-    })()
-  );
+  const [initialNotifiedIds] = useState<Set<string>>(loadNotifiedIds);
+  const notifiedIdsRef = useRef<Set<string>>(initialNotifiedIds);
   const inFlightStatusRef = useRef<boolean>(false);
+  const hasLoadedRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const locatingRef = useRef<boolean>(false);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      fetchSeqRef.current += 1;
+      inFlightStatusRef.current = false;
+      if (toastTimeoutRef.current) {
+        clearTimeout(toastTimeoutRef.current);
+        toastTimeoutRef.current = null;
+      }
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     if (toastTimeoutRef.current) {
@@ -252,7 +319,7 @@ export function App() {
     const cleanCode = code.toUpperCase();
     if (!VALID_STATE_CODES.has(cleanCode)) return;
     setSelectedState(cleanCode);
-    setActivePrimaryIndex(0);
+    setSelectedPrimaryId(null);
     setShowHeroFullText(false);
     setVisibleHistoryCount(INITIAL_HISTORY_LIMIT);
     setExpandedHistoryId(null);
@@ -267,10 +334,18 @@ export function App() {
     async (force = false) => {
       // Skip background polls while another request is pending (forced refreshes always run)
       if (!force && inFlightStatusRef.current) return;
+      if (force && fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      const seq = ++fetchSeqRef.current;
+
       inFlightStatusRef.current = true;
       const startMs = Date.now();
       if (force) setRefreshing(true);
       let ok = false;
+      const timeoutMs = force || !hasLoadedRef.current ? 10_000 : 8_000;
       try {
         const endpoint = force
           ? `/api/flag-status?fresh=1&t=${startMs}`
@@ -278,29 +353,42 @@ export function App() {
         const data = await fetchJsonWithTimeout<FlagStatusPayload>(
           endpoint,
           force ? { cache: 'no-store' } : {},
-          force ? 4500 : 6000
+          timeoutMs,
+          controller.signal
         );
+        if (seq !== fetchSeqRef.current) return;
+        hasLoadedRef.current = true;
         setPayload(data);
         setFetchError(false);
         setNowTick(Date.now());
         ok = true;
       } catch {
+        if (seq !== fetchSeqRef.current) return;
         setFetchError(true);
       } finally {
-        inFlightStatusRef.current = false;
-        if (force) {
-          const elapsed = Date.now() - startMs;
-          if (elapsed < 400) {
-            await new Promise((resolve) => setTimeout(resolve, 400 - elapsed));
+        if (seq === fetchSeqRef.current) {
+          if (fetchAbortRef.current === controller) {
+            fetchAbortRef.current = null;
           }
-          setRefreshing(false);
-          showToast(
-            ok
-              ? 'Live flag status updated'
-              : 'Could not refresh live feeds — showing last known status'
-          );
+          inFlightStatusRef.current = false;
+          if (force) {
+            const elapsed = Date.now() - startMs;
+            if (elapsed < 400) {
+              await new Promise((resolve) => setTimeout(resolve, 400 - elapsed));
+            }
+            if (seq === fetchSeqRef.current) {
+              setRefreshing(false);
+              showToast(
+                ok
+                  ? 'Live flag status updated'
+                  : 'Could not refresh live feeds — showing last known status'
+              );
+            }
+          }
+          if (seq === fetchSeqRef.current) {
+            setLoading(false);
+          }
         }
-        setLoading(false);
       }
     },
     [showToast]
@@ -328,6 +416,8 @@ export function App() {
   }, [fetchStatus]);
 
   const detectUserState = async () => {
+    if (locatingRef.current) return;
+    locatingRef.current = true;
     const startMs = Date.now();
     setLocating(true);
     let detectedCode: string | null = null;
@@ -338,6 +428,74 @@ export function App() {
       const isoMatch = trimmed.match(/^US-([A-Z]{2})$/);
       const code = isoMatch ? isoMatch[1] : trimmed;
       return VALID_STATE_CODES.has(code) ? code : null;
+    };
+
+    const extractUsSubdivisionCode = (subdivision: unknown, country: unknown): string | null => {
+      if (typeof subdivision !== 'string') return null;
+      const trimmed = subdivision.trim().toUpperCase();
+      const isoMatch = trimmed.match(/^US-([A-Z]{2})$/);
+      if (isoMatch) {
+        return VALID_STATE_CODES.has(isoMatch[1]) ? isoMatch[1] : null;
+      }
+      if (typeof country === 'string' && country.trim().toUpperCase() === 'US') {
+        return VALID_STATE_CODES.has(trimmed) ? trimmed : null;
+      }
+      return null;
+    };
+
+    const extractTerritoryCountryCode = (country: unknown): string | null => {
+      if (typeof country !== 'string') return null;
+      const code = country.trim().toUpperCase();
+      return US_TERRITORY_COUNTRY_CODES.has(code) ? code : null;
+    };
+
+    const lookupServerLocate = async (
+      targetCoords: { lat: number; lon: number } | null
+    ): Promise<string | null> => {
+      try {
+        const params = new URLSearchParams({ t: String(Date.now()) });
+        if (targetCoords) {
+          params.set('lat', String(targetCoords.lat));
+          params.set('lon', String(targetCoords.lon));
+        }
+        const data = await fetchJsonWithTimeout<{ stateCode?: string }>(
+          `/api/locate?${params.toString()}`,
+          { cache: 'no-store' },
+          3500
+        );
+        return extractValidCode(data?.stateCode);
+      } catch {
+        return null;
+      }
+    };
+
+    const lookupBigDataCloud = async (
+      targetCoords: { lat: number; lon: number } | null
+    ): Promise<string | null> => {
+      try {
+        const geoUrl = targetCoords
+          ? `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(
+              String(targetCoords.lat)
+            )}&longitude=${encodeURIComponent(String(targetCoords.lon))}&localityLanguage=en`
+          : 'https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=en';
+        const geo = await fetchJsonWithTimeout<{
+          principalSubdivisionCode?: string;
+          countryCode?: string;
+        }>(
+          geoUrl,
+          {
+            credentials: 'omit',
+            cache: 'no-store',
+          },
+          3500
+        );
+        return (
+          extractUsSubdivisionCode(geo?.principalSubdivisionCode, geo?.countryCode) ||
+          extractTerritoryCountryCode(geo?.countryCode)
+        );
+      } catch {
+        return null;
+      }
     };
 
     const getBrowserCoordinates = (timeoutMs: number): Promise<{ lat: number; lon: number } | null> => {
@@ -383,66 +541,18 @@ export function App() {
         // ignore permissions API errors on unsupported browsers
       }
 
-      try {
-        const params = new URLSearchParams({ t: String(Date.now()) });
-        if (coords) {
-          params.set('lat', String(coords.lat));
-          params.set('lon', String(coords.lon));
-        }
-        const data = await fetchJsonWithTimeout<{ stateCode?: string }>(
-          `/api/locate?${params.toString()}`,
-          { cache: 'no-store' },
-          3500
-        );
-        detectedCode = extractValidCode(data?.stateCode);
-      } catch {
-        // fall through to client-side lookup
-      }
+      detectedCode = await lookupServerLocate(coords);
 
       if (!detectedCode) {
-        try {
-          const geoUrl = coords
-            ? `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${encodeURIComponent(
-                String(coords.lat)
-              )}&longitude=${encodeURIComponent(String(coords.lon))}&localityLanguage=en`
-            : 'https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=en';
-          const geo = await fetchJsonWithTimeout<{
-            principalSubdivisionCode?: string;
-            countryCode?: string;
-          }>(
-            geoUrl,
-            {
-              credentials: 'omit',
-              cache: 'no-store',
-            },
-            3500
-          );
-          detectedCode =
-            extractValidCode(geo?.principalSubdivisionCode) ||
-            extractValidCode(geo?.countryCode);
-        } catch {
-          // fall through
-        }
+        detectedCode = await lookupBigDataCloud(coords);
       }
 
       if (!detectedCode && !coords && geoPermissionState !== 'denied') {
-        const promptCoords = await getBrowserCoordinates(3500);
+        const promptCoords = await getBrowserCoordinates(12_000);
         if (promptCoords) {
-          try {
-            const params = new URLSearchParams({
-              lat: String(promptCoords.lat),
-              lon: String(promptCoords.lon),
-              t: String(Date.now()),
-            });
-            const data = await fetchJsonWithTimeout<{ stateCode?: string }>(
-              `/api/locate?${params.toString()}`,
-              { cache: 'no-store' },
-              3500
-            );
-            detectedCode = extractValidCode(data?.stateCode);
-          } catch {
-            // ignore
-          }
+          detectedCode =
+            (await lookupServerLocate(promptCoords)) ||
+            (await lookupBigDataCloud(promptCoords));
         }
       }
     } finally {
@@ -450,6 +560,7 @@ export function App() {
       if (elapsed < 400) {
         await new Promise((resolve) => setTimeout(resolve, 400 - elapsed));
       }
+      locatingRef.current = false;
       setLocating(false);
 
       if (detectedCode) {
@@ -460,36 +571,6 @@ export function App() {
       } else {
         showToast('Could not auto-detect location — please select your state');
       }
-    }
-  };
-
-  const toggleAlerts = async () => {
-    if (!supportsNotifications) return;
-
-    if (alertsEnabled) {
-      setAlertsEnabled(false);
-      try {
-        localStorage.setItem(STORAGE_ALERT_KEY, 'false');
-      } catch {
-        // ignore
-      }
-      showToast('Half-staff browser alerts paused');
-      return;
-    }
-
-    try {
-      const perm = await Notification.requestPermission();
-      if (perm === 'granted') {
-        setAlertsEnabled(true);
-        localStorage.setItem(STORAGE_ALERT_KEY, 'true');
-        showToast(`Alerts enabled for ${selectedStateName} & U.S. orders`);
-      } else {
-        setAlertsEnabled(false);
-        localStorage.setItem(STORAGE_ALERT_KEY, 'false');
-        showToast('Notifications blocked in browser settings');
-      }
-    } catch {
-      showToast('Notifications unavailable on this browser');
     }
   };
 
@@ -511,6 +592,48 @@ export function App() {
   const activeNoticesForState = useMemo(() => {
     return relevantNotices.filter((n) => isNoticeActiveOnDate(n, todayDate));
   }, [relevantNotices, todayDate]);
+
+  const toggleAlerts = async () => {
+    if (!supportsNotifications) return;
+
+    if (alertsEnabled) {
+      setAlertsEnabled(false);
+      try {
+        localStorage.setItem(STORAGE_ALERT_KEY, 'false');
+      } catch {
+        // ignore
+      }
+      showToast('Half-staff browser alerts paused');
+      return;
+    }
+
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        for (const notice of activeNoticesForState) {
+          notifiedIdsRef.current.add(notice.id);
+        }
+        persistNotifiedIds(notifiedIdsRef.current);
+        setAlertsEnabled(true);
+        try {
+          localStorage.setItem(STORAGE_ALERT_KEY, 'true');
+        } catch {
+          // ignore
+        }
+        showToast(`Alerts enabled for ${selectedStateName} & U.S. orders`);
+      } else {
+        setAlertsEnabled(false);
+        try {
+          localStorage.setItem(STORAGE_ALERT_KEY, 'false');
+        } catch {
+          // ignore
+        }
+        showToast('Notifications blocked in browser settings');
+      }
+    } catch {
+      showToast('Notifications unavailable on this browser');
+    }
+  };
 
   const allHistoryNotices = useMemo(() => {
     const activeIds = new Set(activeNoticesForState.map((n) => n.id));
@@ -542,36 +665,54 @@ export function App() {
 
   const hasInitialError = !loading && !payload && fetchError;
   const isHalfStaff = !loading && Boolean(payload) && activeNoticesForState.length > 0;
-  const safePrimaryIdx =
-    activePrimaryIndex < activeNoticesForState.length ? activePrimaryIndex : 0;
-  const primaryNotice: NormalizedNotice | null = activeNoticesForState[safePrimaryIdx] || null;
-  const coActiveNotices = useMemo(
-    () => activeNoticesForState.filter((_, idx) => idx !== safePrimaryIdx),
-    [activeNoticesForState, safePrimaryIdx]
+  const primaryNotice: NormalizedNotice | null = useMemo(
+    () =>
+      activeNoticesForState.find((n) => n.id === selectedPrimaryId) ||
+      activeNoticesForState[0] ||
+      null,
+    [activeNoticesForState, selectedPrimaryId]
   );
+  const coActiveNotices = useMemo(
+    () => activeNoticesForState.filter((n) => n.id !== primaryNotice?.id),
+    [activeNoticesForState, primaryNotice]
+  );
+  const hasDegradedPrimarySource = useMemo(() => {
+    if (!payload?.sources) return false;
+    return payload.sources.some(
+      (src) =>
+        src.status === 'degraded' &&
+        (src.name.includes('HalfStaff.org') || src.name.includes('White House'))
+    );
+  }, [payload]);
 
-  // Trigger browser notification if alerts are enabled and an active half-staff notice is present
+  // Trigger browser notification if alerts are enabled and new active half-staff notices appear
   useEffect(() => {
-    if (!alertsEnabled || !primaryNotice || !supportsNotifications) return;
-    if (lastNotifiedIdRef.current === primaryNotice.id) return;
-    lastNotifiedIdRef.current = primaryNotice.id;
-    try {
-      localStorage.setItem(STORAGE_LAST_NOTIFIED_KEY, primaryNotice.id);
-    } catch {
-      // ignore
+    if (!alertsEnabled || activeNoticesForState.length === 0 || !supportsNotifications) return;
+    const unnotified = activeNoticesForState.filter((n) => !notifiedIdsRef.current.has(n.id));
+    if (unnotified.length === 0) return;
+
+    for (const notice of unnotified) {
+      notifiedIdsRef.current.add(notice.id);
     }
+    persistNotifiedIds(notifiedIdsRef.current);
 
     if (Notification.permission === 'granted') {
-      try {
-        new Notification(`Half-Staff Active: ${primaryNotice.title}`, {
-          body: primaryNotice.summary,
+      for (const notice of unnotified) {
+        const title = `Half-Staff Active: ${notice.title}`;
+        const options: NotificationOptions = {
+          body: notice.summary,
           icon: '/favicon.svg',
-        });
-      } catch {
-        // ignore
+        };
+        try {
+          new Notification(title, options);
+        } catch {
+          navigator.serviceWorker?.ready
+            .then((reg) => reg.showNotification(title, options))
+            .catch(() => {});
+        }
       }
     }
-  }, [alertsEnabled, primaryNotice, supportsNotifications]);
+  }, [alertsEnabled, activeNoticesForState, supportsNotifications]);
 
   const activeScope = useMemo<'federal' | 'state' | 'both' | 'none'>(() => {
     if (!isHalfStaff) return 'none';
@@ -581,6 +722,7 @@ export function App() {
     return hasFed ? 'federal' : 'state';
   }, [isHalfStaff, activeNoticesForState]);
 
+  const hasDirectStatePortal = Boolean(STATE_OFFICIAL_LINKS[selectedState]);
   const statePortalLink = STATE_OFFICIAL_LINKS[selectedState] || {
     label: `${selectedStateName} on HalfStaff.org`,
     url: `https://halfstaff.org/state/${selectedState.toLowerCase()}/`,
@@ -673,7 +815,7 @@ export function App() {
               onClick={toggleAlerts}
               aria-pressed={alertsEnabled}
               title={alertsEnabled ? 'Half-staff alerts enabled' : 'Enable half-staff alerts'}
-              aria-label={alertsEnabled ? 'Half-staff alerts enabled' : 'Enable half-staff alerts'}
+              aria-label="Half-staff browser alerts"
               className={`flex h-9 min-w-9 shrink-0 items-center justify-center gap-1 rounded-full border px-2.5 sm:px-3 text-xs font-medium whitespace-nowrap shadow-xs transition ${
                 alertsEnabled
                   ? 'border-amber-500/60 bg-amber-500/15 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300'
@@ -699,7 +841,7 @@ export function App() {
             onClick={toggleTheme}
             aria-pressed={theme === 'dark'}
             title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label="Dark mode"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-slate-300 bg-white/95 text-slate-700 shadow-xs transition hover:border-slate-400 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:border-slate-700 dark:hover:text-white"
           >
             {theme === 'dark' ? (
@@ -927,43 +1069,38 @@ export function App() {
                 aria-label="Additional active half-staff proclamations today"
                 className="mt-4 space-y-2 text-left"
               >
-                {coActiveNotices.map((coNotice) => {
-                  const actualIdx = activeNoticesForState.findIndex((n) => n.id === coNotice.id);
-                  return (
-                    <div
-                      key={coNotice.id}
-                      className="flex items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs dark:border-amber-500/25 dark:bg-amber-500/10"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-300">
-                          <Layers aria-hidden="true" className="h-3 w-3 shrink-0" />
-                          <span className="truncate">
-                            Also Active:{' '}
-                            {coNotice.scope === 'federal'
-                              ? 'U.S. Order'
-                              : `${coNotice.stateName || selectedStateName} Order`}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 truncate font-semibold text-slate-900 dark:text-white">
-                          {coNotice.title}
-                        </p>
+                {coActiveNotices.map((coNotice) => (
+                  <div
+                    key={coNotice.id}
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs dark:border-amber-500/25 dark:bg-amber-500/10"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-300">
+                        <Layers aria-hidden="true" className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          Also Active:{' '}
+                          {coNotice.scope === 'federal'
+                            ? 'U.S. Order'
+                            : `${coNotice.stateName || selectedStateName} Order`}
+                        </span>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (actualIdx >= 0) {
-                            setActivePrimaryIndex(actualIdx);
-                            setShowHeroFullText(false);
-                          }
-                        }}
-                        className="shrink-0 rounded-full border border-amber-600/35 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-white dark:border-amber-400/30 dark:bg-slate-900/90 dark:text-amber-200 dark:hover:bg-slate-900"
-                      >
-                        View
-                      </button>
+                      <p className="mt-0.5 truncate font-semibold text-slate-900 dark:text-white">
+                        {coNotice.title}
+                      </p>
                     </div>
-                  );
-                })}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPrimaryId(coNotice.id);
+                        setShowHeroFullText(false);
+                      }}
+                      className="shrink-0 rounded-full border border-amber-600/35 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-white dark:border-amber-400/30 dark:bg-slate-900/90 dark:text-amber-200 dark:hover:bg-slate-900"
+                    >
+                      View
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -998,17 +1135,21 @@ export function App() {
                 White House
                 <span className="sr-only"> (opens in new tab)</span>
               </a>
-              ,{' '}
-              <a
-                href={toSafeHttpUrl(statePortalLink.url)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-medium text-slate-800 underline decoration-slate-400 underline-offset-4 transition hover:text-amber-800 hover:decoration-amber-700 dark:font-normal dark:text-slate-200 dark:decoration-slate-600 dark:hover:text-amber-300 dark:hover:decoration-amber-400"
-              >
-                {statePortalLink.label}
-                <span className="sr-only"> (opens in new tab)</span>
-              </a>
-              , or{' '}
+              {hasDirectStatePortal ? ', ' : ' or '}
+              {hasDirectStatePortal && (
+                <>
+                  <a
+                    href={toSafeHttpUrl(statePortalLink.url)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-slate-800 underline decoration-slate-400 underline-offset-4 transition hover:text-amber-800 hover:decoration-amber-700 dark:font-normal dark:text-slate-200 dark:decoration-slate-600 dark:hover:text-amber-300 dark:hover:decoration-amber-400"
+                  >
+                    {statePortalLink.label}
+                    <span className="sr-only"> (opens in new tab)</span>
+                  </a>
+                  , or{' '}
+                </>
+              )}
               <a
                 href={`https://halfstaff.org/state/${selectedState.toLowerCase()}/`}
                 target="_blank"
@@ -1020,6 +1161,17 @@ export function App() {
               </a>
               .
             </p>
+          </div>
+        )}
+
+        {/* Subtle warning if a primary live feed is currently degraded */}
+        {!loading && payload && hasDegradedPrimarySource && (
+          <div
+            role="status"
+            className="mt-4 inline-flex max-w-md items-center gap-1.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300"
+          >
+            <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span>Some live feeds are temporarily degraded — showing cached data where available.</span>
           </div>
         )}
 
@@ -1270,45 +1422,50 @@ export function App() {
                         Connected Live Feeds
                       </h2>
                       {payload.fetchedAt && (
-                        <span className="shrink-0 whitespace-nowrap text-slate-600 dark:text-slate-400">
-                          Updated{' '}
-                          {new Date(payload.fetchedAt).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })}
+                        <span
+                          title={new Date(payload.fetchedAt).toLocaleString()}
+                          className="shrink-0 whitespace-nowrap text-slate-600 dark:text-slate-400"
+                        >
+                          {formatRelativeTime(payload.fetchedAt, nowTick)}
                         </span>
                       )}
                     </div>
                     <div className="space-y-1.5">
                       {payload.sources.map((src) => (
-                        <div key={src.name} className="flex items-center justify-between gap-3">
-                          <a
-                            href={toSafeHttpUrl(src.url)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="min-w-0 truncate hover:text-slate-900 hover:underline dark:hover:text-slate-200"
-                          >
-                            {src.name}
-                            <span className="sr-only"> (opens in new tab)</span>
-                          </a>
-                          <span
-                            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium ${
-                              src.status === 'ok'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-amber-800 dark:text-amber-300'
-                            }`}
-                          >
+                        <div key={src.name} className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-3">
+                            <a
+                              href={toSafeHttpUrl(src.url)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-w-0 truncate hover:text-slate-900 hover:underline dark:hover:text-slate-200"
+                            >
+                              {src.name}
+                              <span className="sr-only"> (opens in new tab)</span>
+                            </a>
                             <span
-                              aria-hidden="true"
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium ${
                                 src.status === 'ok'
-                                  ? 'bg-emerald-600 dark:bg-emerald-400'
-                                  : 'bg-amber-600 dark:bg-amber-400'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-amber-800 dark:text-amber-300'
                               }`}
-                            />
-                            <span>{src.status === 'ok' ? 'Live' : 'Fallback'}</span>
-                          </span>
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  src.status === 'ok'
+                                    ? 'bg-emerald-600 dark:bg-emerald-400'
+                                    : 'bg-amber-600 dark:bg-amber-400'
+                                }`}
+                              />
+                              <span>{src.status === 'ok' ? 'Live' : 'Fallback'}</span>
+                            </span>
+                          </div>
+                          {src.status === 'degraded' && src.note && (
+                            <p className="text-[10px] leading-snug text-amber-800/90 dark:text-amber-300/80">
+                              {src.note}
+                            </p>
+                          )}
                         </div>
                       ))}
                     </div>

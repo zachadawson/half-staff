@@ -98,6 +98,7 @@ export const US_STATES_ONLY = US_STATES.filter((s) => s.group === 'state');
 export const US_TERRITORIES_AND_DC = US_STATES.filter((s) => s.group === 'territory');
 
 export const VALID_STATE_CODES = new Set(US_STATES.map((s) => s.code));
+export const US_TERRITORY_COUNTRY_CODES = new Set(['PR', 'GU', 'VI', 'AS', 'MP']);
 
 export const STATE_OFFICIAL_LINKS: Record<string, { label: string; url: string }> = {
   MN: {
@@ -130,22 +131,6 @@ export function getLocalDateIso(date: Date = new Date()): string {
 }
 
 /**
- * Formats an ISO date string (YYYY-MM-DD) into a readable local display string
- * (e.g., "Sat, Oct 17, 2026").
- */
-export function formatDisplayDate(dateIso: string): string {
-  if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return '';
-  const d = new Date(dateIso + 'T12:00:00');
-  if (isNaN(d.getTime())) return dateIso;
-  return d.toLocaleDateString('en-US', {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
-/**
  * Formats a fetchedAt timestamp into a compact human-readable freshness string.
  */
 export function formatRelativeTime(isoTimestamp: string | null | undefined, nowMs = Date.now()): string {
@@ -158,73 +143,12 @@ export function formatRelativeTime(isoTimestamp: string | null | undefined, nowM
   if (diffMin < 60) return `Updated ${diffMin}m ago`;
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `Updated ${diffHr}h ago`;
-  return `Updated ${new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-}
-
-/**
- * Computes the next statutory U.S. Flag Code annual half-staff observance from a given YYYY-MM-DD date.
- */
-export function getUpcomingFederalObservance(targetDateIso: string): {
-  name: string;
-  dateIso: string;
-  formattedDate: string;
-  note: string;
-} {
-  const baseYear = Number.parseInt(targetDateIso.slice(0, 4), 10) || new Date().getFullYear();
-
-  const buildYearObservances = (yr: number) => {
-    // Memorial Day: last Monday in May
-    const may31 = new Date(Date.UTC(yr, 4, 31, 12, 0, 0));
-    const memorialDayNum = 31 - ((may31.getUTCDay() + 6) % 7);
-    const memorialIso = `${yr}-05-${String(memorialDayNum).padStart(2, '0')}`;
-
-    // National Fallen Firefighters Memorial Service: first Sunday in October
-    const oct1 = new Date(Date.UTC(yr, 9, 1, 12, 0, 0));
-    const firstSunOctNum = 1 + ((7 - oct1.getUTCDay()) % 7);
-    const firefightersIso = `${yr}-10-${String(firstSunOctNum).padStart(2, '0')}`;
-
-    return [
-      {
-        name: 'Peace Officers Memorial Day',
-        dateIso: `${yr}-05-15`,
-        note: 'Sunrise to sunset',
-      },
-      {
-        name: 'Memorial Day',
-        dateIso: memorialIso,
-        note: 'Sunrise until noon',
-      },
-      {
-        name: 'Patriot Day',
-        dateIso: `${yr}-09-11`,
-        note: 'Sunrise to sunset',
-      },
-      {
-        name: 'Fallen Firefighters Memorial Day',
-        dateIso: firefightersIso,
-        note: 'Sunrise to sunset',
-      },
-      {
-        name: 'Pearl Harbor Remembrance Day',
-        dateIso: `${yr}-12-07`,
-        note: 'Sunrise to sunset',
-      },
-    ].sort((a, b) => a.dateIso.localeCompare(b.dateIso));
-  };
-
-  const candidates = [...buildYearObservances(baseYear), ...buildYearObservances(baseYear + 1)];
-  const next = candidates.find((c) => c.dateIso > targetDateIso) || candidates[0];
-  const d = new Date(next.dateIso + 'T12:00:00');
-  const formattedDate = d.toLocaleDateString('en-US', {
+  return `Updated ${new Date(ts).toLocaleString([], {
     month: 'short',
     day: 'numeric',
-    year: next.dateIso.slice(0, 4) !== targetDateIso.slice(0, 4) ? 'numeric' : undefined,
-  });
-
-  return {
-    ...next,
-    formattedDate,
-  };
+    hour: 'numeric',
+    minute: '2-digit',
+  })}`;
 }
 
 /**
@@ -260,20 +184,30 @@ export function isNoticeActiveOnDate(notice: NormalizedNotice, targetDateIso: st
   return diffDays >= 0 && diffDays <= 30;
 }
 
+function parseValidDateIso(dateIso: string | null | undefined): Date | null {
+  if (!dateIso || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
+  const d = new Date(dateIso + 'T12:00:00');
+  return isNaN(d.getTime()) ? null : d;
+}
+
 export function formatDateRange(dateStart: string, dateEnd: string | null, isOngoing: boolean): string {
-  if (!dateStart) return '';
-  const start = new Date(dateStart + 'T12:00:00');
+  const start = parseValidDateIso(dateStart);
+  if (!start) return '';
+
+  const end = parseValidDateIso(dateEnd);
+  const validDateEnd = end ? dateEnd : null;
+
   const startFmt = start.toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
-    year: !dateEnd || dateStart.slice(0, 4) !== dateEnd.slice(0, 4) ? 'numeric' : undefined,
+    year: !validDateEnd || dateStart.slice(0, 4) !== validDateEnd.slice(0, 4) ? 'numeric' : undefined,
   });
 
-  if (isOngoing || !dateEnd) {
+  if (isOngoing || !end || !validDateEnd) {
     return `${startFmt} – Ongoing`;
   }
 
-  if (dateStart === dateEnd) {
+  if (dateStart === validDateEnd) {
     return start.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -281,7 +215,6 @@ export function formatDateRange(dateStart: string, dateEnd: string | null, isOng
     });
   }
 
-  const end = new Date(dateEnd + 'T12:00:00');
   const endFmt = end.toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
@@ -334,16 +267,17 @@ export function getGoogleCalendarUrl(notice: NormalizedNotice): string {
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
 }
 
+const textEncoder = new TextEncoder();
+
 /**
  * Folds an iCalendar content line to 75 octets per RFC 5545 §3.1.
  */
 function foldIcsLine(line: string): string {
-  const encoder = new TextEncoder();
   const parts: string[] = [];
   let current = '';
   let currentBytes = 0;
   for (const ch of line) {
-    const chBytes = encoder.encode(ch).length;
+    const chBytes = textEncoder.encode(ch).length;
     const limit = parts.length === 0 ? 75 : 74; // continuation lines start with a space
     if (currentBytes + chBytes > limit) {
       parts.push(current);
@@ -357,19 +291,23 @@ function foldIcsLine(line: string): string {
   return parts.join('\r\n ');
 }
 
-export function downloadNoticeIcs(notice: NormalizedNotice): void {
+export function buildNoticeIcs(notice: NormalizedNotice): string {
   const { start: startClean, end: endClean } = getCalendarDateRange(notice);
 
   const escapeIcs = (str: string) =>
     str
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
       .replace(/\\/g, '\\\\')
       .replace(/;/g, '\\;')
       .replace(/,/g, '\\,')
       .replace(/\r?\n|\r/g, '\\n');
 
-  const safeUid = notice.id.replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeUid = notice.id.replace(/[^a-zA-Z0-9_-]/g, '') || 'notice';
   const safeSourceUrl = toSafeHttpUrl(notice.sourceUrl).replace(/[\r\n]/g, '');
-  const scopePrefix = notice.scope === 'federal' ? 'U.S. Flag Half-Staff' : `${notice.stateCode || 'State'} Flag Half-Staff`;
+  const scopePrefix =
+    notice.scope === 'federal'
+      ? 'U.S. Flag Half-Staff'
+      : `${notice.stateName || notice.stateCode || 'State'} Flag Half-Staff`;
   const summary = escapeIcs(`${scopePrefix}: ${notice.title}`);
   const description = escapeIcs(`${notice.summary}\n\nOfficial Source: ${safeSourceUrl}`);
 
@@ -392,8 +330,13 @@ export function downloadNoticeIcs(notice: NormalizedNotice): void {
     .map(foldIcsLine)
     .join('\r\n');
 
+  return icsLines + '\r\n';
+}
+
+export function downloadNoticeIcs(notice: NormalizedNotice): void {
+  const icsContent = buildNoticeIcs(notice);
   const safeDateSlug = notice.dateStart.replace(/[^0-9-]/g, '').slice(0, 10) || 'event';
-  const blob = new Blob([icsLines], { type: 'text/calendar;charset=utf-8' });
+  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -401,6 +344,6 @@ export function downloadNoticeIcs(notice: NormalizedNotice): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  // Revoking synchronously can cancel the download in Safari/Firefox
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Revoking synchronously or too quickly can cancel the download in Safari/Firefox
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

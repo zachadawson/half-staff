@@ -19,7 +19,7 @@ A mobile-first, responsive web application that shows at a glance whether the Am
 
 ### Prerequisites
 
-- Node.js 20+ and npm
+- Node.js 24+ and npm
 
 ### Installation & Development
 
@@ -43,7 +43,7 @@ npm run preview
 
 ## Deploying to Cloudflare
 
-This project is pre-configured for **Cloudflare Workers + Static Assets** via [`server/worker.ts`](server/worker.ts) and [`wrangler.toml`](wrangler.toml) (and also includes [`functions/api/flag-status.ts`](functions/api/flag-status.ts) for Cloudflare Pages).
+This project is pre-configured for **Cloudflare Workers + Static Assets** via [`server/worker.ts`](server/worker.ts) and [`wrangler.toml`](wrangler.toml).
 
 ### Deploy via Cloudflare Workers Builds or CLI
 

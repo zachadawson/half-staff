@@ -1,4 +1,4 @@
-const CACHE_NAME = 'half-staff-pwa-v6';
+const CACHE_NAME = 'half-staff-pwa-v7';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -39,18 +39,22 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Always bypass Service Worker interception for geolocation and forced live refreshes
+  const isFlagStatusApi =
+    url.pathname === '/api/flag-status' || url.pathname === '/api/flag-status/';
+  const isForcedRefresh =
+    url.searchParams.get('refresh') === '1' || url.searchParams.get('fresh') === '1';
+
+  // Always bypass Service Worker interception for the SW script, forced live refreshes, and all other /api/ paths
   if (
-    url.pathname.startsWith('/api/locate') ||
-    (url.pathname.startsWith('/api/flag-status') &&
-      (url.searchParams.get('refresh') === '1' || url.searchParams.get('fresh') === '1'))
+    url.pathname === '/sw.js' ||
+    (url.pathname.startsWith('/api/') && (!isFlagStatusApi || isForcedRefresh))
   ) {
     return;
   }
 
   // Network-first with cache fallback for standard flag status API and HTML navigation
-  if (url.pathname.startsWith('/api/flag-status') || request.mode === 'navigate') {
-    const cacheKey = url.pathname.startsWith('/api/flag-status')
+  if (isFlagStatusApi || request.mode === 'navigate') {
+    const cacheKey = isFlagStatusApi
       ? new Request(new URL('/api/flag-status', self.location.origin).toString())
       : request;
 
@@ -59,7 +63,12 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response.ok) {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, clone));
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(cacheKey, clone))
+                .catch(() => {})
+            );
           }
           return response;
         })
@@ -67,7 +76,7 @@ self.addEventListener('fetch', (event) => {
           const cached = await caches.match(cacheKey);
           if (cached) return cached;
           if (request.mode === 'navigate') {
-            return caches.match('/index.html');
+            return (await caches.match('/index.html')) || Response.error();
           }
           throw new Error('Offline and no cached response available');
         })
@@ -80,14 +89,20 @@ self.addEventListener('fetch', (event) => {
     caches.match(request).then((cachedResponse) => {
       const fetchPromise = fetch(request)
         .then((networkResponse) => {
-          if (networkResponse.ok) {
+          if (networkResponse.ok && networkResponse.type === 'basic') {
             const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put(request, clone))
+                .catch(() => {})
+            );
           }
           return networkResponse;
         })
         .catch(() => cachedResponse || Response.error());
 
+      event.waitUntil(fetchPromise);
       return cachedResponse || fetchPromise;
     })
   );

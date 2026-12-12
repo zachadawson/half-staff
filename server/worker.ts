@@ -1,4 +1,4 @@
-import { getFlagStatusPayload, resolveUserLocation } from './flagStatusCore';
+import { getFlagStatusPayload, resolveUserLocation } from './flagStatusCore.ts';
 
 export interface Env {
   ASSETS?: {
@@ -12,6 +12,12 @@ interface CfProperties {
   region?: string;
 }
 
+const STRICT_NUM_RE = /^-?\d+(?:\.\d+)?$/;
+
+function parseStrictCoord(param: string | null): number | null {
+  return param !== null && STRICT_NUM_RE.test(param) ? Number.parseFloat(param) : null;
+}
+
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -21,7 +27,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.bigdatacloud.net; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.bigdatacloud.net; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
 };
 
 function withSecurityHeaders(response: Response): Response {
@@ -38,95 +44,80 @@ function withSecurityHeaders(response: Response): Response {
   });
 }
 
+function jsonResponse(
+  request: Request,
+  body: unknown,
+  status: number,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return withSecurityHeaders(
+    new Response(request.method === 'HEAD' ? null : JSON.stringify(body), {
+      status,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...extraHeaders,
+      },
+    })
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/locate' || url.pathname === '/api/locate/') {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
-        return withSecurityHeaders(
-          new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
-            status: 405,
-            headers: {
-              Allow: 'GET, HEAD',
-              'Content-Type': 'application/json; charset=utf-8',
-            },
-          })
-        );
+        return jsonResponse(request, { error: 'Method Not Allowed' }, 405, {
+          Allow: 'GET, HEAD',
+        });
       }
 
-      const latParam = url.searchParams.get('lat');
-      const lonParam = url.searchParams.get('lon');
-      const lat = latParam !== null ? Number.parseFloat(latParam) : null;
-      const lon = lonParam !== null ? Number.parseFloat(lonParam) : null;
+      try {
+        const lat = parseStrictCoord(url.searchParams.get('lat'));
+        const lon = parseStrictCoord(url.searchParams.get('lon'));
 
-      const cf = (request as Request & { cf?: CfProperties }).cf;
-      const cfRegionCode = cf?.regionCode || request.headers.get('cf-region-code');
-      const cfCountry = cf?.country || request.headers.get('cf-ipcountry');
+        const cf = (request as Request & { cf?: CfProperties }).cf;
+        const cfRegionCode = cf?.regionCode ?? null;
+        const cfCountry = cf?.country || request.headers.get('cf-ipcountry');
 
-      const result = await resolveUserLocation({
-        lat,
-        lon,
-        cfRegionCode,
-        cfCountry,
-      });
+        const result = await resolveUserLocation({
+          lat,
+          lon,
+          cfRegionCode,
+          cfCountry,
+        });
 
-      return withSecurityHeaders(
-        new Response(request.method === 'HEAD' ? null : JSON.stringify(result), {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        })
-      );
+        return jsonResponse(request, result, 200);
+      } catch {
+        return jsonResponse(request, { error: 'Internal Server Error' }, 500);
+      }
     }
 
     if (url.pathname === '/api/flag-status' || url.pathname === '/api/flag-status/') {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
-        return withSecurityHeaders(
-          new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
-            status: 405,
-            headers: {
-              Allow: 'GET, HEAD',
-              'Content-Type': 'application/json; charset=utf-8',
-            },
-          })
-        );
+        return jsonResponse(request, { error: 'Method Not Allowed' }, 405, {
+          Allow: 'GET, HEAD',
+        });
       }
 
       try {
         const forceRefresh =
           url.searchParams.get('refresh') === '1' || url.searchParams.get('fresh') === '1';
-        const payload = await getFlagStatusPayload(forceRefresh);
+        const payload = await getFlagStatusPayload(forceRefresh, { allowInFlightSharing: false });
 
-        return withSecurityHeaders(
-          new Response(request.method === 'HEAD' ? null : JSON.stringify(payload), {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': forceRefresh
-                ? 'no-store'
-                : 'public, max-age=30, s-maxage=60, stale-while-revalidate=300',
-            },
-          })
-        );
+        return jsonResponse(request, payload, 200, {
+          'Cache-Control': forceRefresh
+            ? 'no-store'
+            : 'public, max-age=30, s-maxage=60, stale-while-revalidate=300',
+        });
       } catch {
-        return withSecurityHeaders(
-          new Response(
-            JSON.stringify({
-              error: 'Internal Server Error',
-            }),
-            {
-              status: 500,
-              headers: {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Cache-Control': 'no-store',
-              },
-            }
-          )
-        );
+        return jsonResponse(request, { error: 'Internal Server Error' }, 500);
       }
+    }
+
+    if (url.pathname.startsWith('/api/')) {
+      return jsonResponse(request, { error: 'Not Found' }, 404);
     }
 
     if (env.ASSETS) {

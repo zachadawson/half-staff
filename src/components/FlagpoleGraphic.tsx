@@ -1,7 +1,21 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 // D.C. and territories should not be labeled "STATE" on the flag pennant
 const NON_STATE_CODES = new Set(['DC', 'PR', 'GU', 'VI', 'AS', 'MP']);
+
+// Official 9-row staggered 50-star pattern (6-5-6-5-6-5-6-5-6)
+// Canton dimensions: width = 38.4, height = 25.2 (7 stripes high: 7 * 3.6 = 25.2)
+const STAR_ROWS = Array.from({ length: 9 }, (_, rowIndex) => {
+  const isSixStarRow = rowIndex % 2 === 0;
+  const count = isSixStarRow ? 6 : 5;
+  const cy = 2.6 + rowIndex * 2.5;
+  return Array.from({ length: count }, (__, colIndex) => {
+    const cx = isSixStarRow
+      ? 3.4 + colIndex * 6.32
+      : 6.56 + colIndex * 6.32;
+    return { key: `${rowIndex}-${colIndex}`, cx, cy };
+  });
+}).flat();
 
 interface FlagpoleGraphicProps {
   isHalfStaff: boolean;
@@ -26,22 +40,9 @@ export const FlagpoleGraphic: React.FC<FlagpoleGraphicProps> = ({
   hasError = false,
 }) => {
   const isNeutral = loading || hasError;
-  // Position of the US flag along the pole (top vs half-way down)
-  const flagTopPx = isNeutral ? 48 : isHalfStaff ? 86 : 30;
-
-  // Official 9-row staggered 50-star pattern (6-5-6-5-6-5-6-5-6)
-  // Canton dimensions: width = 38.4, height = 25.2 (7 stripes high: 7 * 3.6 = 25.2)
-  const starRows = Array.from({ length: 9 }, (_, rowIndex) => {
-    const isSixStarRow = rowIndex % 2 === 0;
-    const count = isSixStarRow ? 6 : 5;
-    const cy = 2.6 + rowIndex * 2.5;
-    return Array.from({ length: count }, (__, colIndex) => {
-      const cx = isSixStarRow
-        ? 3.4 + colIndex * 6.32
-        : 6.56 + colIndex * 6.32;
-      return { key: `${rowIndex}-${colIndex}`, cx, cy };
-    });
-  }).flat();
+  const uid = useId();
+  const shadeId = `flagShade-${uid}`;
+  const clipId = `flagClip-${uid}`;
 
   const ariaLabel = loading
     ? 'Checking live American flag status'
@@ -97,9 +98,10 @@ export const FlagpoleGraphic: React.FC<FlagpoleGraphicProps> = ({
           {/* Animated US Flag group */}
           <div
             className={`absolute left-[60px] z-20 transition-all duration-1000 ease-in-out motion-reduce:transition-none ${
+              isNeutral ? 'top-[48px]' : isHalfStaff ? 'top-[86px]' : 'top-[30px]'
+            } ${
               isNeutral ? 'opacity-70' : 'opacity-100'
             }`}
-            style={{ top: `${flagTopPx}px` }}
           >
             <div className="animate-flag-wave">
               <svg
@@ -111,18 +113,18 @@ export const FlagpoleGraphic: React.FC<FlagpoleGraphicProps> = ({
                 className="drop-shadow-[0_5px_10px_rgba(15,23,42,0.28)] dark:drop-shadow-[0_6px_12px_rgba(0,0,0,0.55)]"
               >
                 <defs>
-                  <linearGradient id="flagShade" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <linearGradient id={shadeId} x1="0%" y1="0%" x2="100%" y2="0%">
                     <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
                     <stop offset="35%" stopColor="#000000" stopOpacity="0.13" />
                     <stop offset="70%" stopColor="#ffffff" stopOpacity="0.08" />
                     <stop offset="100%" stopColor="#000000" stopOpacity="0.18" />
                   </linearGradient>
-                  <clipPath id="flagClip">
+                  <clipPath id={clipId}>
                     <rect x="0" y="0" width="88.8" height="46.8" rx="1.6" />
                   </clipPath>
                 </defs>
 
-                <g clipPath="url(#flagClip)">
+                <g clipPath={`url(#${clipId})`}>
                   {/* 13 Alternating Stripes (7 Red, 6 White), each height = 3.6 */}
                   {Array.from({ length: 13 }, (_, i) => (
                     <rect
@@ -139,7 +141,7 @@ export const FlagpoleGraphic: React.FC<FlagpoleGraphicProps> = ({
                   <rect x="0" y="0" width="38.4" height="25.2" fill="#3c3b6e" />
 
                   {/* Official 50 Stars (5 rows of 6 + 4 rows of 5) */}
-                  {starRows.map((star) => (
+                  {STAR_ROWS.map((star) => (
                     <circle
                       key={star.key}
                       cx={star.cx}
@@ -155,7 +157,7 @@ export const FlagpoleGraphic: React.FC<FlagpoleGraphicProps> = ({
                     y="0"
                     width="88.8"
                     height="46.8"
-                    fill="url(#flagShade)"
+                    fill={`url(#${shadeId})`}
                   />
                 </g>
               </svg>
